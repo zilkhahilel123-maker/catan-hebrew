@@ -315,7 +315,7 @@ export const MainMenu: React.FC = () => {
             </div>
 
             <p className="text-[11px] text-[#e8d5b5]/80 text-center leading-relaxed">
-              חיבור ישיר בין דפדפנים (Peer-to-Peer) ללא צורך בשרת. מקומות פנויים מתמלאים אוטומטית בשחקני AI.
+              משחק אונליין בזמן אמת — עובד מכל מחשב, טלפון ורשת. מקומות פנויים מתמלאים אוטומטית בשחקני AI.
             </p>
           </div>
         )}

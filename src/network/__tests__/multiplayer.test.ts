@@ -178,4 +178,30 @@ describe('P2P Multiplayer Protocol & Rules', () => {
     state = applyEndTurn(state);
     expect(state.currentPlayerIndex).toBe(1);
   });
+
+  it('preserves null fields and empty arrays across JSON roundtrip serialization', () => {
+    const state = completeFastSetup([
+      { name: 'אלון', isAI: false },
+      { name: 'יואב', isAI: false },
+      { name: 'נועם', isAI: true },
+      { name: 'תמר', isAI: true },
+    ]);
+
+    const sanitized = sanitizeStateForPlayer(state, 1);
+    const roundtripped = JSON.parse(JSON.stringify(sanitized));
+
+    expect(roundtripped.winnerId).toBeNull();
+    expect(roundtripped.discardQueue).toEqual([]);
+    expect(roundtripped.players[1].devCards).toEqual([]);
+    const emptyVertex = Object.values(roundtripped.vertices).find(
+      (v: any) => v.building === null
+    ) as any;
+    expect(emptyVertex).toBeDefined();
+    expect(emptyVertex.building).toBeNull();
+    const emptyEdge = Object.values(roundtripped.edges).find(
+      (e: any) => e.road === null
+    ) as any;
+    expect(emptyEdge).toBeDefined();
+    expect(emptyEdge.road).toBeNull();
+  });
 });

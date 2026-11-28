@@ -1,26 +1,68 @@
-import Peer, { DataConnection } from 'peerjs';
-import { AISpeed, BoardMode, GameState, LobbySeat, PlayerColor } from '../engine/types';
+import {
+  AISpeed,
+  BoardMode,
+  GameState,
+  LobbySeat,
+  PlayerColor,
+} from '../engine/types';
 import {
   ClientAction,
-  ClientMessage,
   HostMessage,
   generateRoomCode,
   normalizeRoomCode,
-  roomCodeToPeerId,
   sanitizeStateForPlayer,
 } from './protocol';
+
+const FIREBASE_DB_URL =
+  'https://catan-hebrew-default-rtdb.europe-west1.firebasedatabase.app';
 
 const SEAT_COLORS: PlayerColor[] = ['red', 'blue', 'white', 'orange'];
 const DEFAULT_AI_NAMES = ['אלון', 'דנה', 'נועם', 'תמר'];
 
-const PEER_OPTIONS = {
-  config: {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-    ],
-  },
-};
+const ROOM_STALE_MS = 2 * 60 * 60 * 1000;
+const HOST_HEARTBEAT_MS = 8000;
+const HOST_TIMEOUT_MS = 35000;
+const CLIENT_HEARTBEAT_MS = 8000;
+const CLIENT_TIMEOUT_MS = 38000;
+const POLL_INTERVAL_MS = 1600;
+
+interface RoomMetaRecord {
+  status: 'lobby' | 'playing' | 'closed';
+  boardMode: BoardMode;
+  aiSpeed: AISpeed;
+  seatsJson: string;
+  hostAliveAt: number;
+  seq: number;
+}
+
+interface JoinRequestRecord {
+  clientId: string;
+  name: string;
+  ts: number;
+}
+
+interface JoinResponseRecord {
+  ok: boolean;
+  seatId?: number;
+  message?: string;
+}
+
+interface ActionRecord {
+  seatId: number;
+  clientId: string;
+  actionJson: string;
+  ts: number;
+}
+
+interface SeatStateRecord {
+  seq: number;
+  stateJson: string;
+}
+
+interface LeaveOrHeartbeatRecord {
+  clientId: string;
+  ts: number;
+}
 
 export interface HostCallbacks {
   onRoomReady: (roomCode: string, seats: LobbySeat[]) => void;
@@ -39,14 +81,181 @@ export interface ClientCallbacks {
   onError: (message: string) => void;
 }
 
-class PeerManager {
-  private peer: Peer | null = null;
-  private hostConnections = new Map<number, DataConnection>();
-  private clientConn: DataConnection | null = null;
+async function fbRequest<T>(
+  path: string,
+  method: 'GET' | 'PUT' | 'POST' | 'PATCH' | 'DELETE',
+  body?: unknown,
+  keepalive = false
+): Promise<T> {
+  const url = `${FIREBASE_DB_URL}/${path}.json`;
+  const res = await fetch(url, {
+    method,
+    cache: 'no-store',
+    keepalive,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) {
+    throw new Error(`Firebase HTTP ${res.status}`);
+  }
+  const text = await res.text();
+  if (!text) return null as T;
+  return JSON.parse(text) as T;
+}
+
+const fbGet = <T>(path: string) => fbRequest<T | null>(path, 'GET');
+const fbPut = (path: string, body: unknown, keepalive = false) =>
+  fbRequest<unknown>(path, 'PUT', body, keepalive);
+const fbPost = (path: string, body: unknown) =>
+  fbRequest<{ name: string }>(path, 'POST', body);
+const fbPatch = (path: string, body: unknown, keepalive = false) =>
+  fbRequest<unknown>(path, 'PATCH', body, keepalive);
+const fbDelete = (path: string) => fbRequest<unknown>(path, 'DELETE');
+
+function makeUid(): string {
+  return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/**
+ * Dual-transport listener: Firebase REST Server-Sent Events (instant push)
+ * backed by a lightweight polling timer so strict proxies never miss updates.
+ */
+function subscribeNode<T>(
+  path: string,
+  onData: (data: T | null) => void,
+  isCurrentSession: () => boolean
+): () => void {
+  let closed = false;
+  let es: EventSource | null = null;
+  let currentValue: unknown = undefined;
+
+  const deliver = (val: unknown) => {
+    if (closed || !isCurrentSession()) return;
+    currentValue = val;
+    onData((val as T | null) ?? null);
+  };
+
+  const applyPatch = (relPath: string, data: unknown) => {
+    if (relPath === '/' || relPath === '') {
+      if (
+        data &&
+        typeof data === 'object' &&
+        !Array.isArray(data) &&
+        currentValue &&
+        typeof currentValue === 'object' &&
+        !Array.isArray(currentValue)
+      ) {
+        deliver({ ...(currentValue as Record<string, unknown>), ...(data as Record<string, unknown>) });
+      } else {
+        deliver(data);
+      }
+      return;
+    }
+
+    const keys = relPath.split('/').filter(Boolean);
+    if (keys.length === 1) {
+      const base =
+        currentValue && typeof currentValue === 'object' && !Array.isArray(currentValue)
+          ? { ...(currentValue as Record<string, unknown>) }
+          : {};
+      if (data === null) {
+        delete base[keys[0]];
+      } else {
+        base[keys[0]] = data;
+      }
+      deliver(base);
+    } else {
+      // Nested patch: refresh full node cleanly
+      void pollOnce();
+    }
+  };
+
+  const pollOnce = async () => {
+    if (closed || !isCurrentSession()) return;
+    try {
+      const val = await fbGet<T>(path);
+      deliver(val);
+    } catch {
+      // Transient network hiccup; next poll retries
+    }
+  };
+
+  if (typeof EventSource !== 'undefined') {
+    try {
+      es = new EventSource(`${FIREBASE_DB_URL}/${path}.json`);
+      es.addEventListener('put', (ev) => {
+        if (closed || !isCurrentSession()) return;
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data) as {
+            path: string;
+            data: unknown;
+          };
+          if (parsed.path === '/') {
+            deliver(parsed.data);
+          } else {
+            applyPatch(parsed.path, parsed.data);
+          }
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      });
+      es.addEventListener('patch', (ev) => {
+        if (closed || !isCurrentSession()) return;
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data) as {
+            path: string;
+            data: unknown;
+          };
+          applyPatch(parsed.path, parsed.data);
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      });
+    } catch {
+      es = null;
+    }
+  }
+
+  void pollOnce();
+  const pollTimer = setInterval(() => {
+    void pollOnce();
+  }, POLL_INTERVAL_MS);
+
+  return () => {
+    closed = true;
+    clearInterval(pollTimer);
+    if (es) {
+      try {
+        es.close();
+      } catch {
+        // ignore close error
+      }
+      es = null;
+    }
+  };
+}
+
+class FirebaseRoomManager {
   private mode: 'offline' | 'host' | 'client' = 'offline';
   private roomCode: string | null = null;
+  private sessionId = 0;
   private seats: LobbySeat[] = [];
+  private seatClientIds = new Map<number, string>();
+  private seatLastSeen = new Map<number, number>();
+  private processedJoinIds = new Set<string>();
+  private processedActionIds = new Set<string>();
   private hostCallbacks: HostCallbacks | null = null;
+  private unsubscribers: Array<() => void> = [];
+  private intervals: Array<ReturnType<typeof setInterval>> = [];
+  private cleanupUnload: (() => void) | null = null;
+
+  private clientId: string | null = null;
+  private clientSeatId: number | null = null;
+  private lobbySeq = 0;
+  private stateSeq = 0;
+  private lastAppliedLobbySeq = -1;
+  private lastAppliedStateSeq = -1;
+  private lastRoomStatus: RoomMetaRecord['status'] | null = null;
 
   getMode() {
     return this.mode;
@@ -67,118 +276,236 @@ class PeerManager {
     }));
   }
 
-  createRoom(hostName: string, callbacks: HostCallbacks): void {
+  async createRoom(hostName: string, callbacks: HostCallbacks): Promise<void> {
     this.destroy();
+    const mySession = ++this.sessionId;
+    const isActive = () => this.sessionId === mySession && this.mode === 'host';
+
     this.mode = 'host';
     this.hostCallbacks = callbacks;
     this.seats = this.buildInitialSeats(hostName);
+    this.lobbySeq = 1;
+    this.stateSeq = 0;
 
-    const tryBindPeer = (attempt = 0) => {
-      const code = generateRoomCode();
-      const peerId = roomCodeToPeerId(code);
-      const peer = new Peer(peerId, PEER_OPTIONS);
-      this.peer = peer;
-
-      peer.on('open', () => {
-        if (this.peer !== peer) return;
-        this.roomCode = code;
-        callbacks.onRoomReady(code, [...this.seats]);
-      });
-
-      peer.on('connection', (conn) => {
-        if (this.peer !== peer) {
-          conn.close();
-          return;
+    try {
+      let chosenCode: string | null = null;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const candidate = generateRoomCode();
+        const existing = await fbGet<RoomMetaRecord>(`rooms/${candidate}/meta`);
+        const isAvailable =
+          !existing ||
+          existing.status === 'closed' ||
+          Date.now() - (existing.hostAliveAt || 0) > ROOM_STALE_MS;
+        if (isAvailable) {
+          chosenCode = candidate;
+          break;
         }
-        this.handleIncomingConnection(conn);
-      });
+      }
 
-      peer.on('error', (err) => {
-        if (this.peer !== peer) return;
-        if (err.type === 'unavailable-id' && attempt < 3) {
-          peer.destroy();
-          tryBindPeer(attempt + 1);
-          return;
-        }
-        callbacks.onError(this.translatePeerError(err.type, err.message));
-      });
-    };
+      if (!chosenCode) {
+        chosenCode = generateRoomCode();
+      }
+      if (!isActive()) return;
 
-    tryBindPeer(0);
+      this.roomCode = chosenCode;
+      const { boardMode, aiSpeed } = callbacks.getBoardSettings();
+
+      await fbDelete(`rooms/${chosenCode}`);
+      if (!isActive()) return;
+
+      const meta: RoomMetaRecord = {
+        status: 'lobby',
+        boardMode,
+        aiSpeed,
+        seatsJson: JSON.stringify(this.seats),
+        hostAliveAt: Date.now(),
+        seq: this.lobbySeq,
+      };
+      await fbPut(`rooms/${chosenCode}/meta`, meta);
+      if (!isActive()) return;
+
+      this.startHostListeners(chosenCode, mySession);
+      callbacks.onRoomReady(chosenCode, [...this.seats]);
+    } catch {
+      if (!isActive()) return;
+      callbacks.onError('לא ניתן לפתוח חדר כרגע — בדוק את החיבור לאינטרנט ונסה שוב');
+      this.destroy();
+    }
   }
 
-  private handleIncomingConnection(conn: DataConnection): void {
-    let assignedSeatId: number | null = null;
+  private startHostListeners(code: string, mySession: number): void {
+    const isActive = () => this.sessionId === mySession && this.mode === 'host';
 
-    conn.on('data', (raw) => {
-      const msg = raw as ClientMessage;
-      if (!msg || typeof msg !== 'object') return;
+    // 1. Incoming join requests
+    this.unsubscribers.push(
+      subscribeNode<Record<string, JoinRequestRecord>>(
+        `rooms/${code}/joinRequests`,
+        (reqMap) => {
+          if (!reqMap || !isActive()) return;
+          for (const [reqId, req] of Object.entries(reqMap)) {
+            if (!req || this.processedJoinIds.has(reqId)) continue;
+            this.processedJoinIds.add(reqId);
+            void this.handleJoinRequest(code, reqId, req, isActive);
+          }
+        },
+        isActive
+      )
+    );
 
-      if (msg.type === 'JOIN') {
-        if (assignedSeatId !== null) return;
+    // 2. Incoming client gameplay actions
+    this.unsubscribers.push(
+      subscribeNode<Record<string, ActionRecord>>(
+        `rooms/${code}/actions`,
+        (actMap) => {
+          if (!actMap || !isActive()) return;
+          const entries = Object.entries(actMap).sort(
+            (a, b) => (a[1]?.ts ?? 0) - (b[1]?.ts ?? 0)
+          );
+          for (const [actId, rec] of entries) {
+            if (!rec || this.processedActionIds.has(actId)) continue;
+            this.processedActionIds.add(actId);
+            void fbDelete(`rooms/${code}/actions/${actId}`).catch(() => {});
 
-        // Only allow joining while in lobby or allow replacing AI seat if still in MENU
-        const currentState = this.hostCallbacks?.getCurrentGameState();
-        if (currentState && currentState.phase !== 'MENU') {
-          conn.send({
-            type: 'ERROR',
-            message: 'המשחק בחדר זה כבר התחיל',
-          } satisfies HostMessage);
-          setTimeout(() => conn.close(), 150);
-          return;
-        }
+            if (this.seatClientIds.get(rec.seatId) !== rec.clientId) {
+              continue;
+            }
+            this.seatLastSeen.set(rec.seatId, Date.now());
+            try {
+              const action = JSON.parse(rec.actionJson) as ClientAction;
+              this.hostCallbacks?.onClientAction(rec.seatId, action);
+            } catch {
+              // ignore malformed action
+            }
+          }
+        },
+        isActive
+      )
+    );
 
-        const openSeat = this.seats.find((s) => !s.isHost && s.isAI);
-        if (!openSeat) {
-          conn.send({
-            type: 'ERROR',
-            message: 'החדר מלא (מקסימום 4 שחקנים)',
-          } satisfies HostMessage);
-          setTimeout(() => conn.close(), 150);
-          return;
-        }
+    // 3. Explicit client leaves
+    this.unsubscribers.push(
+      subscribeNode<Record<string, LeaveOrHeartbeatRecord>>(
+        `rooms/${code}/leaves`,
+        (leaveMap) => {
+          if (!leaveMap || !isActive()) return;
+          for (const [seatKey, rec] of Object.entries(leaveMap)) {
+            const seatId = Number(seatKey);
+            if (!rec || Number.isNaN(seatId)) continue;
+            if (this.seatClientIds.get(seatId) === rec.clientId) {
+              void fbDelete(`rooms/${code}/leaves/${seatKey}`).catch(() => {});
+              this.handleClientDrop(seatId);
+            }
+          }
+        },
+        isActive
+      )
+    );
 
-        assignedSeatId = openSeat.seatId;
-        const cleanName =
-          (msg.name || '').trim().slice(0, 16) || `שחקן ${assignedSeatId + 1}`;
+    // 4. Client heartbeats
+    this.unsubscribers.push(
+      subscribeNode<Record<string, LeaveOrHeartbeatRecord>>(
+        `rooms/${code}/heartbeats`,
+        (hbMap) => {
+          if (!hbMap || !isActive()) return;
+          for (const [seatKey, rec] of Object.entries(hbMap)) {
+            const seatId = Number(seatKey);
+            if (!rec || Number.isNaN(seatId)) continue;
+            if (this.seatClientIds.get(seatId) === rec.clientId) {
+              this.seatLastSeen.set(seatId, Date.now());
+            }
+          }
+        },
+        isActive
+      )
+    );
 
-        this.seats = this.seats.map((s) =>
-          s.seatId === assignedSeatId
-            ? { ...s, name: cleanName, isAI: false, connected: true }
-            : s
+    // 5. Host heartbeat + stale client watchdog
+    this.intervals.push(
+      setInterval(() => {
+        if (!isActive()) return;
+        void fbPatch(`rooms/${code}/meta`, { hostAliveAt: Date.now() }).catch(
+          () => {}
         );
-        this.hostConnections.set(assignedSeatId, conn);
-        this.hostCallbacks?.onLobbyChanged([...this.seats]);
-        this.broadcastLobby();
+        const now = Date.now();
+        for (const [seatId] of this.seatClientIds.entries()) {
+          const last = this.seatLastSeen.get(seatId) ?? now;
+          if (now - last > CLIENT_TIMEOUT_MS) {
+            this.handleClientDrop(seatId);
+          }
+        }
+      }, HOST_HEARTBEAT_MS)
+    );
+
+    if (typeof window !== 'undefined') {
+      const onUnload = () => {
+        void fbPatch(
+          `rooms/${code}/meta`,
+          { status: 'closed', hostAliveAt: Date.now() },
+          true
+        ).catch(() => {});
+      };
+      window.addEventListener('beforeunload', onUnload);
+      this.cleanupUnload = () => window.removeEventListener('beforeunload', onUnload);
+    }
+  }
+
+  private async handleJoinRequest(
+    code: string,
+    reqId: string,
+    req: JoinRequestRecord,
+    isActive: () => boolean
+  ): Promise<void> {
+    try {
+      void fbDelete(`rooms/${code}/joinRequests/${reqId}`).catch(() => {});
+      if (!isActive()) return;
+
+      const currentState = this.hostCallbacks?.getCurrentGameState();
+      if (currentState && currentState.phase !== 'MENU') {
+        await fbPut(`rooms/${code}/joinResponses/${req.clientId}`, {
+          ok: false,
+          message: 'המשחק בחדר זה כבר התחיל',
+        } satisfies JoinResponseRecord);
         return;
       }
 
-      if (msg.type === 'ACTION' && assignedSeatId !== null) {
-        this.hostCallbacks?.onClientAction(assignedSeatId, msg.action);
+      const openSeat = this.seats.find((s) => !s.isHost && s.isAI);
+      if (!openSeat) {
+        await fbPut(`rooms/${code}/joinResponses/${req.clientId}`, {
+          ok: false,
+          message: 'החדר מלא (מקסימום 4 שחקנים)',
+        } satisfies JoinResponseRecord);
         return;
       }
 
-      if (msg.type === 'LEAVE' && assignedSeatId !== null) {
-        this.handleClientDrop(assignedSeatId);
-      }
-    });
+      const assignedSeatId = openSeat.seatId;
+      const cleanName =
+        (req.name || '').trim().slice(0, 16) || `שחקן ${assignedSeatId + 1}`;
 
-    conn.on('close', () => {
-      if (assignedSeatId !== null) {
-        this.handleClientDrop(assignedSeatId);
-      }
-    });
+      this.seats = this.seats.map((s) =>
+        s.seatId === assignedSeatId
+          ? { ...s, name: cleanName, isAI: false, connected: true }
+          : s
+      );
+      this.seatClientIds.set(assignedSeatId, req.clientId);
+      this.seatLastSeen.set(assignedSeatId, Date.now());
 
-    conn.on('error', () => {
-      if (assignedSeatId !== null) {
-        this.handleClientDrop(assignedSeatId);
-      }
-    });
+      await fbPut(`rooms/${code}/joinResponses/${req.clientId}`, {
+        ok: true,
+        seatId: assignedSeatId,
+      } satisfies JoinResponseRecord);
+
+      if (!isActive()) return;
+      this.hostCallbacks?.onLobbyChanged([...this.seats]);
+      this.broadcastLobby();
+    } catch {
+      // ignore transient join error
+    }
   }
 
   private handleClientDrop(seatId: number): void {
-    if (!this.hostConnections.has(seatId)) return;
-    this.hostConnections.delete(seatId);
+    if (!this.seatClientIds.has(seatId)) return;
+    this.seatClientIds.delete(seatId);
+    this.seatLastSeen.delete(seatId);
 
     this.seats = this.seats.map((s) =>
       s.seatId === seatId
@@ -199,38 +526,44 @@ class PeerManager {
   broadcastLobby(): void {
     if (this.mode !== 'host' || !this.roomCode || !this.hostCallbacks) return;
     const { boardMode, aiSpeed } = this.hostCallbacks.getBoardSettings();
+    const currentPhase = this.hostCallbacks.getCurrentGameState().phase;
+    this.lobbySeq += 1;
 
-    for (const [seatId, conn] of this.hostConnections.entries()) {
-      if (!conn.open) continue;
-      conn.send({
-        type: 'LOBBY_UPDATE',
-        roomCode: this.roomCode,
-        seats: this.seats,
-        boardMode,
-        aiSpeed,
-        yourSeatId: seatId,
-      } satisfies HostMessage);
-    }
+    void fbPatch(`rooms/${this.roomCode}/meta`, {
+      status: currentPhase === 'MENU' ? 'lobby' : 'playing',
+      boardMode,
+      aiSpeed,
+      seatsJson: JSON.stringify(this.seats),
+      hostAliveAt: Date.now(),
+      seq: this.lobbySeq,
+    }).catch(() => {});
   }
 
   broadcastGameState(state: GameState): void {
-    if (this.mode !== 'host') return;
-    for (const [seatId, conn] of this.hostConnections.entries()) {
-      if (!conn.open) continue;
+    if (this.mode !== 'host' || !this.roomCode) return;
+    const code = this.roomCode;
+    const nextSeq = ++this.stateSeq;
+
+    void fbPatch(`rooms/${code}/meta`, {
+      status: state.phase === 'MENU' ? 'lobby' : 'playing',
+      hostAliveAt: Date.now(),
+    }).catch(() => {});
+
+    for (const [seatId] of this.seatClientIds.entries()) {
       const sanitized = sanitizeStateForPlayer(state, seatId);
-      conn.send({
-        type: 'STATE_SYNC',
-        state: sanitized,
-        yourSeatId: seatId,
-      } satisfies HostMessage);
+      const payload: SeatStateRecord = {
+        seq: nextSeq,
+        stateJson: JSON.stringify(sanitized),
+      };
+      void fbPut(`rooms/${code}/seatStates/${seatId}`, payload).catch(() => {});
     }
   }
 
-  joinRoom(
+  async joinRoom(
     rawRoomCode: string,
     playerName: string,
     callbacks: ClientCallbacks
-  ): void {
+  ): Promise<void> {
     this.destroy();
     const code = normalizeRoomCode(rawRoomCode);
     if (code.length < 4) {
@@ -238,142 +571,274 @@ class PeerManager {
       return;
     }
 
+    const mySession = ++this.sessionId;
+    const isActive = () => this.sessionId === mySession && this.mode === 'client';
+
     this.mode = 'client';
     this.roomCode = code;
+    this.clientId = makeUid();
+    this.clientSeatId = null;
+    this.lastAppliedLobbySeq = -1;
+    this.lastAppliedStateSeq = -1;
+    this.lastRoomStatus = null;
 
-    const peer = new Peer(PEER_OPTIONS);
-    this.peer = peer;
-    let opened = false;
-    let receivedAnyMessage = false;
+    try {
+      const meta = await fbGet<RoomMetaRecord>(`rooms/${code}/meta`);
+      if (!isActive()) return;
 
-    const connectTimer = setTimeout(() => {
-      if (!receivedAnyMessage && this.peer === peer) {
-        callbacks.onError('לא ניתן להתחבר לחדר — בדוק את הקוד או שהמארח מחובר');
+      if (
+        !meta ||
+        meta.status === 'closed' ||
+        Date.now() - (meta.hostAliveAt || 0) > HOST_TIMEOUT_MS
+      ) {
+        callbacks.onError('לא נמצא חדר פעיל עם הקוד הזה — ודא שהמארח פתח חדר');
         this.destroy();
+        return;
       }
-    }, 12000);
 
-    peer.on('open', () => {
-      if (this.peer !== peer) return;
-      const conn = peer.connect(roomCodeToPeerId(code), { reliable: true });
-      this.clientConn = conn;
+      if (meta.status === 'playing') {
+        callbacks.onError('המשחק בחדר זה כבר התחיל');
+        this.destroy();
+        return;
+      }
 
-      conn.on('open', () => {
-        if (this.peer !== peer) return;
-        opened = true;
-        conn.send({
-          type: 'JOIN',
-          name: playerName.trim() || 'שחקן',
-        } satisfies ClientMessage);
+      const clientId = this.clientId;
+      await fbPost(`rooms/${code}/joinRequests`, {
+        clientId,
+        name: playerName.trim().slice(0, 16) || 'שחקן',
+        ts: Date.now(),
+      } satisfies JoinRequestRecord);
+      if (!isActive()) return;
+
+      // Wait for host join response
+      const joinResp = await new Promise<JoinResponseRecord>((resolve, reject) => {
+        let settled = false;
+        let unsub: (() => void) | null = null;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          unsub?.();
+          reject(new Error('TIMEOUT'));
+        }, 12000);
+
+        unsub = subscribeNode<JoinResponseRecord>(
+          `rooms/${code}/joinResponses/${clientId}`,
+          (resp) => {
+            if (!resp || settled || !isActive()) return;
+            settled = true;
+            clearTimeout(timer);
+            unsub?.();
+            resolve(resp);
+          },
+          isActive
+        );
       });
 
-      conn.on('data', (raw) => {
-        if (this.peer !== peer) return;
-        receivedAnyMessage = true;
-        clearTimeout(connectTimer);
-        const msg = raw as HostMessage;
-        if (!msg || typeof msg !== 'object') return;
+      if (!isActive()) return;
+      void fbDelete(`rooms/${code}/joinResponses/${clientId}`).catch(() => {});
 
-        if (msg.type === 'LOBBY_UPDATE') {
-          callbacks.onLobbyUpdate(msg);
-        } else if (msg.type === 'STATE_SYNC') {
-          callbacks.onStateSync(msg);
-        } else if (msg.type === 'ERROR') {
-          callbacks.onError(msg.message);
-          this.destroy();
-        } else if (msg.type === 'HOST_DISCONNECTED') {
-          callbacks.onHostDisconnected(msg.message);
-        }
-      });
+      if (!joinResp.ok || joinResp.seatId === undefined) {
+        callbacks.onError(joinResp.message || 'לא ניתן להצטרף לחדר');
+        this.destroy();
+        return;
+      }
 
-      conn.on('close', () => {
-        clearTimeout(connectTimer);
-        if (this.peer !== peer) return;
-        if (opened && receivedAnyMessage) {
-          callbacks.onHostDisconnected('המארח התנתק מהחדר');
-        } else {
-          callbacks.onError('החיבור לחדר נסגר');
-        }
-      });
+      const seatId = joinResp.seatId;
+      this.clientSeatId = seatId;
 
-      conn.on('error', () => {
-        clearTimeout(connectTimer);
-        if (this.peer !== peer) return;
-        callbacks.onError('שגיאת חיבור מול המארח');
-      });
-    });
+      // Subscribe to room meta (lobby updates & host close)
+      this.unsubscribers.push(
+        subscribeNode<RoomMetaRecord>(
+          `rooms/${code}/meta`,
+          (nextMeta) => {
+            if (!isActive()) return;
+            if (!nextMeta || nextMeta.status === 'closed') {
+              callbacks.onHostDisconnected('המארח סגר את החדר');
+              this.destroy();
+              return;
+            }
+            if (Date.now() - (nextMeta.hostAliveAt || 0) > HOST_TIMEOUT_MS) {
+              callbacks.onHostDisconnected('המארח התנתק מהחדר');
+              this.destroy();
+              return;
+            }
 
-    peer.on('error', (err) => {
-      clearTimeout(connectTimer);
-      if (this.peer !== peer) return;
-      callbacks.onError(this.translatePeerError(err.type, err.message));
-    });
+            this.lastRoomStatus = nextMeta.status;
+            if (
+              nextMeta.status === 'lobby' &&
+              nextMeta.seq > this.lastAppliedLobbySeq
+            ) {
+              this.lastAppliedLobbySeq = nextMeta.seq;
+              try {
+                const seats = JSON.parse(nextMeta.seatsJson) as LobbySeat[];
+                callbacks.onLobbyUpdate({
+                  type: 'LOBBY_UPDATE',
+                  roomCode: code,
+                  seats,
+                  boardMode: nextMeta.boardMode,
+                  aiSpeed: nextMeta.aiSpeed,
+                  yourSeatId: seatId,
+                });
+              } catch {
+                // ignore malformed seats
+              }
+            }
+          },
+          isActive
+        )
+      );
+
+      // Subscribe to authoritative state sync for this seat
+      this.unsubscribers.push(
+        subscribeNode<SeatStateRecord>(
+          `rooms/${code}/seatStates/${seatId}`,
+          (rec) => {
+            if (!rec || !isActive()) return;
+            if (rec.seq <= this.lastAppliedStateSeq) return;
+            this.lastAppliedStateSeq = rec.seq;
+            try {
+              const state = JSON.parse(rec.stateJson) as GameState;
+              callbacks.onStateSync({
+                type: 'STATE_SYNC',
+                state,
+                yourSeatId: seatId,
+              });
+            } catch {
+              // ignore malformed state
+            }
+          },
+          isActive
+        )
+      );
+
+      // Heartbeat + stale host watchdog
+      void fbPut(`rooms/${code}/heartbeats/${seatId}`, {
+        clientId,
+        ts: Date.now(),
+      } satisfies LeaveOrHeartbeatRecord).catch(() => {});
+
+      this.intervals.push(
+        setInterval(() => {
+          if (!isActive()) return;
+          void fbPut(`rooms/${code}/heartbeats/${seatId}`, {
+            clientId,
+            ts: Date.now(),
+          } satisfies LeaveOrHeartbeatRecord).catch(() => {});
+          if (this.lastRoomStatus !== null) {
+            void fbGet<RoomMetaRecord>(`rooms/${code}/meta`)
+              .then((m) => {
+                if (!isActive()) return;
+                if (
+                  !m ||
+                  m.status === 'closed' ||
+                  Date.now() - (m.hostAliveAt || 0) > HOST_TIMEOUT_MS
+                ) {
+                  callbacks.onHostDisconnected('המארח התנתק מהחדר');
+                  this.destroy();
+                }
+              })
+              .catch(() => {});
+          }
+        }, CLIENT_HEARTBEAT_MS)
+      );
+
+      if (typeof window !== 'undefined') {
+        const onUnload = () => {
+          void fbPut(
+            `rooms/${code}/leaves/${seatId}`,
+            { clientId, ts: Date.now() } satisfies LeaveOrHeartbeatRecord,
+            true
+          ).catch(() => {});
+        };
+        window.addEventListener('beforeunload', onUnload);
+        this.cleanupUnload = () =>
+          window.removeEventListener('beforeunload', onUnload);
+      }
+    } catch (err) {
+      if (!isActive()) return;
+      const msg =
+        err instanceof Error && err.message === 'TIMEOUT'
+          ? 'המארח לא הגיב — ודא שהמארח מחובר ונסה שוב'
+          : 'לא ניתן להתחבר לחדר — בדוק את הקוד ונסה שוב';
+      callbacks.onError(msg);
+      this.destroy();
+    }
   }
 
   sendAction(action: ClientAction): void {
-    if (this.mode !== 'client' || !this.clientConn || !this.clientConn.open) {
+    if (
+      this.mode !== 'client' ||
+      !this.roomCode ||
+      this.clientSeatId === null ||
+      !this.clientId
+    ) {
       return;
     }
-    this.clientConn.send({ type: 'ACTION', action } satisfies ClientMessage);
+    const payload: ActionRecord = {
+      seatId: this.clientSeatId,
+      clientId: this.clientId,
+      actionJson: JSON.stringify(action),
+      ts: Date.now(),
+    };
+    void fbPost(`rooms/${this.roomCode}/actions`, payload).catch(() => {});
   }
 
   destroy(): void {
-    if (this.mode === 'host') {
-      for (const conn of this.hostConnections.values()) {
-        try {
-          if (conn.open) {
-            conn.send({
-              type: 'HOST_DISCONNECTED',
-              message: 'המארח סגר את החדר',
-            } satisfies HostMessage);
-          }
-          conn.close();
-        } catch {
-          // ignore close errors
-        }
-      }
-    } else if (this.mode === 'client' && this.clientConn) {
-      try {
-        if (this.clientConn.open) {
-          this.clientConn.send({ type: 'LEAVE' } satisfies ClientMessage);
-        }
-        this.clientConn.close();
-      } catch {
-        // ignore close errors
-      }
+    const prevMode = this.mode;
+    const prevCode = this.roomCode;
+    const prevSeatId = this.clientSeatId;
+    const prevClientId = this.clientId;
+
+    this.sessionId += 1;
+
+    for (const unsub of this.unsubscribers) {
+      unsub();
+    }
+    this.unsubscribers = [];
+
+    for (const timer of this.intervals) {
+      clearInterval(timer);
+    }
+    this.intervals = [];
+
+    if (this.cleanupUnload) {
+      this.cleanupUnload();
+      this.cleanupUnload = null;
     }
 
-    this.hostConnections.clear();
-    this.clientConn = null;
-    this.hostCallbacks = null;
+    if (prevMode === 'host' && prevCode) {
+      void fbPatch(
+        `rooms/${prevCode}/meta`,
+        { status: 'closed', hostAliveAt: Date.now() },
+        true
+      ).catch(() => {});
+    } else if (
+      prevMode === 'client' &&
+      prevCode &&
+      prevSeatId !== null &&
+      prevClientId
+    ) {
+      void fbPut(
+        `rooms/${prevCode}/leaves/${prevSeatId}`,
+        { clientId: prevClientId, ts: Date.now() } satisfies LeaveOrHeartbeatRecord,
+        true
+      ).catch(() => {});
+    }
+
     this.mode = 'offline';
     this.roomCode = null;
     this.seats = [];
-
-    if (this.peer) {
-      try {
-        this.peer.destroy();
-      } catch {
-        // ignore destroy errors
-      }
-      this.peer = null;
-    }
-  }
-
-  private translatePeerError(type: string | undefined, fallback: string): string {
-    switch (type) {
-      case 'peer-unavailable':
-        return 'לא נמצא חדר עם הקוד הזה — ודא שהמארח פתח חדר';
-      case 'network':
-      case 'disconnected':
-      case 'server-error':
-        return 'בעיית רשת מול שרת האיתות — נסה שוב בעוד רגע';
-      case 'browser-incompatible':
-        return 'הדפדפן אינו תומך ב-WebRTC';
-      default:
-        return fallback || 'שגיאת תקשורת P2P';
-    }
+    this.seatClientIds.clear();
+    this.seatLastSeen.clear();
+    this.processedJoinIds.clear();
+    this.processedActionIds.clear();
+    this.hostCallbacks = null;
+    this.clientId = null;
+    this.clientSeatId = null;
+    this.lastAppliedLobbySeq = -1;
+    this.lastAppliedStateSeq = -1;
+    this.lastRoomStatus = null;
   }
 }
 
-export const peerManager = new PeerManager();
+export const peerManager = new FirebaseRoomManager();
