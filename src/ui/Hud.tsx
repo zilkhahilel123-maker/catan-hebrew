@@ -314,8 +314,11 @@ export const Hud: React.FC = () => {
                   <div className="flex items-center justify-between gap-2 text-xs sm:text-sm font-extrabold">
                     <div className="flex items-center gap-2 min-w-0">
                       <span
-                        className="w-3.5 h-3.5 rounded-full shrink-0 border border-black/70 shadow-sm"
-                        style={{ backgroundColor: PLAYER_HEX_COLORS[p.color] }}
+                        className="w-4 h-4 rounded-full shrink-0 border-2 border-[#fff3d6]/90 ring-1 ring-black/80"
+                        style={{
+                          backgroundColor: PLAYER_HEX_COLORS[p.color],
+                          boxShadow: `0 0 9px ${PLAYER_HEX_COLORS[p.color]}cc, inset 0 2px 3px rgba(255,255,255,0.48), inset 0 -2px 3px rgba(0,0,0,0.45)`,
+                        }}
                       />
                       <span className="truncate text-[#fff4dc]">
                         {p.name} - {vp.total} נק׳
@@ -486,8 +489,8 @@ export const Hud: React.FC = () => {
       <div className="absolute bottom-3 left-3 sm:bottom-4 sm:left-4 flex flex-col items-start gap-2 pointer-events-auto">
         <GameLog open={logOpen} onClose={() => setLogOpen(false)} />
 
-        <WoodPanel className="p-2.5 sm:p-3 flex flex-col items-center gap-2">
-          <div className="w-full flex items-center justify-between px-1">
+        <WoodPanel className="p-2.5 sm:p-3 flex flex-col items-center gap-2 border-[#d4a44e]/85 ring-1 ring-[#ffd866]/25 shadow-[0_10px_28px_rgba(0,0,0,0.65)]">
+          <div className="w-full flex items-center justify-between px-1 pb-1 border-b border-[#d4a44e]/35">
             <span className="text-sm sm:text-base font-black text-[#fff4dc]">
               המשאבים שלי
             </span>

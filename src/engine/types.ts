@@ -31,10 +31,10 @@ export const TERRAIN_LABELS_HE: Record<TerrainType, string> = {
 export type PlayerColor = 'red' | 'blue' | 'white' | 'orange';
 
 export const PLAYER_HEX_COLORS: Record<PlayerColor, string> = {
-  red: '#c92a2a',
-  blue: '#1c7ed6',
-  white: '#f1f3f5',
-  orange: '#e8590c',
+  red: '#d90429',
+  blue: '#0066ff',
+  white: '#f8fafc',
+  orange: '#ff9f00',
 };
 
 export const PLAYER_COLOR_LABELS_HE: Record<PlayerColor, string> = {
