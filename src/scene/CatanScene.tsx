@@ -1,0 +1,460 @@
+import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
+import { OrbitControls } from '@react-three/drei';
+import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+import * as THREE from 'three';
+import { BUILD_COSTS } from '../engine/types';
+import {
+  canAfford,
+  getLegalCityVertices,
+  getLegalRoadEdges,
+  getLegalRobberHexes,
+  getLegalSettlementVertices,
+  useGameStore,
+} from '../store/gameStore';
+import { BoardPieces } from './BoardPieces';
+import { Dice3D } from './Dice3D';
+import { HexGrid } from './HexTile';
+import { SeaRing } from './SeaRing';
+import { createWoodTableTexture } from './textures';
+
+const DEFAULT_CAMERA_POS = new THREE.Vector3(0, 11.0, 9.7);
+const DEFAULT_CAMERA_TARGET = new THREE.Vector3(0, 0.05, 0.25);
+
+/** OrbitControls with bounded isometric limits and smooth camera reset support. */
+const CameraRig: React.FC<{ resetToken: number }> = ({ resetToken }) => {
+  const controlsRef = useRef<OrbitControlsImpl>(null);
+  const { camera } = useThree();
+  const isResettingRef = useRef(false);
+  const prevTokenRef = useRef(resetToken);
+
+  useEffect(() => {
+    if (resetToken !== prevTokenRef.current) {
+      prevTokenRef.current = resetToken;
+      isResettingRef.current = true;
+    }
+  }, [resetToken]);
+
+  useFrame((_, delta) => {
+    if (!isResettingRef.current || !controlsRef.current) return;
+    const alpha = 1 - Math.exp(-8 * delta);
+    camera.position.lerp(DEFAULT_CAMERA_POS, alpha);
+    controlsRef.current.target.lerp(DEFAULT_CAMERA_TARGET, alpha);
+    controlsRef.current.update();
+
+    if (
+      camera.position.distanceTo(DEFAULT_CAMERA_POS) < 0.03 &&
+      controlsRef.current.target.distanceTo(DEFAULT_CAMERA_TARGET) < 0.03
+    ) {
+      camera.position.copy(DEFAULT_CAMERA_POS);
+      controlsRef.current.target.copy(DEFAULT_CAMERA_TARGET);
+      controlsRef.current.update();
+      isResettingRef.current = false;
+    }
+  });
+
+  return (
+    <OrbitControls
+      ref={controlsRef}
+      makeDefault
+      target={[
+        DEFAULT_CAMERA_TARGET.x,
+        DEFAULT_CAMERA_TARGET.y,
+        DEFAULT_CAMERA_TARGET.z,
+      ]}
+      enableDamping
+      dampingFactor={0.08}
+      minDistance={5.2}
+      maxDistance={21.0}
+      minPolarAngle={0.28}
+      maxPolarAngle={Math.PI / 2.28}
+      enablePan
+      panSpeed={0.75}
+      onStart={() => {
+        isResettingRef.current = false;
+      }}
+    />
+  );
+};
+
+/** Warm rustic wooden tabletop underneath the Catan island. */
+const WoodTabletop: React.FC = React.memo(() => {
+  const { geo, mat } = useMemo(() => {
+    const tex = createWoodTableTexture();
+    tex.repeat.set(2.2, 2.2);
+    return {
+      geo: new THREE.BoxGeometry(36, 0.4, 30),
+      mat: new THREE.MeshStandardMaterial({
+        map: tex,
+        roughness: 0.82,
+        metalness: 0.04,
+      }),
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      geo.dispose();
+      mat.map?.dispose();
+      mat.dispose();
+    };
+  }, [geo, mat]);
+
+  return (
+    <mesh
+      geometry={geo}
+      material={mat}
+      position={[0, -0.32, 0]}
+      receiveShadow
+    />
+  );
+});
+WoodTabletop.displayName = 'WoodTabletop';
+
+interface CloudClusterDef {
+  basePos: [number, number, number];
+  scale: number;
+  speed: number;
+  phase: number;
+}
+
+const CLOUD_CLUSTERS: CloudClusterDef[] = [
+  { basePos: [-6.4, 1.55, -4.3], scale: 1.05, speed: 0.25, phase: 0.0 },
+  { basePos: [6.3, 1.7, -4.6], scale: 1.15, speed: 0.21, phase: 1.7 },
+  { basePos: [-6.8, 1.45, 4.4], scale: 0.95, speed: 0.28, phase: 3.1 },
+  { basePos: [6.7, 1.5, 4.2], scale: 1.0, speed: 0.23, phase: 4.5 },
+];
+
+const PUFF_OFFSETS: Array<{ pos: [number, number, number]; r: number }> = [
+  { pos: [0, 0, 0], r: 0.58 },
+  { pos: [-0.48, -0.08, 0.08], r: 0.42 },
+  { pos: [0.46, -0.06, -0.05], r: 0.46 },
+  { pos: [0.16, 0.14, 0.24], r: 0.38 },
+  { pos: [-0.22, 0.1, -0.22], r: 0.36 },
+];
+
+/** Soft stylized drifting corner clouds matching the rustic 3D scene aesthetic. */
+const CornerClouds: React.FC = React.memo(() => {
+  const groupRefs = useRef<Array<THREE.Group | null>>([]);
+
+  const { puffGeo, cloudMat } = useMemo(() => {
+    return {
+      puffGeo: new THREE.SphereGeometry(1, 14, 12),
+      cloudMat: new THREE.MeshStandardMaterial({
+        color: '#ffffff',
+        roughness: 0.96,
+        metalness: 0.0,
+        transparent: true,
+        opacity: 0.82,
+      }),
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      puffGeo.dispose();
+      cloudMat.dispose();
+    };
+  }, [puffGeo, cloudMat]);
+
+  useFrame(({ clock }) => {
+    const t = clock.getElapsedTime();
+    CLOUD_CLUSTERS.forEach((c, idx) => {
+      const grp = groupRefs.current[idx];
+      if (!grp) return;
+      grp.position.x = c.basePos[0] + Math.sin(t * c.speed + c.phase) * 0.42;
+      grp.position.y =
+        c.basePos[1] + Math.cos(t * c.speed * 1.3 + c.phase) * 0.08;
+    });
+  });
+
+  return (
+    <group>
+      {CLOUD_CLUSTERS.map((c, idx) => (
+        <group
+          key={idx}
+          ref={(el) => {
+            groupRefs.current[idx] = el;
+          }}
+          position={c.basePos}
+          scale={[c.scale * 1.25, c.scale * 0.55, c.scale * 0.9]}
+        >
+          {PUFF_OFFSETS.map((p, pIdx) => (
+            <mesh
+              key={pIdx}
+              geometry={puffGeo}
+              material={cloudMat}
+              position={p.pos}
+              scale={p.r}
+            />
+          ))}
+        </group>
+      ))}
+    </group>
+  );
+});
+CornerClouds.displayName = 'CornerClouds';
+
+const SceneContent: React.FC = () => {
+  const phase = useGameStore((s) => s.phase);
+  const players = useGameStore((s) => s.players);
+  const currentPlayerIndex = useGameStore((s) => s.currentPlayerIndex);
+  const localPlayerId = useGameStore((s) => s.localPlayerId);
+  const lastSetupSettlementVertexId = useGameStore(
+    (s) => s.lastSetupSettlementVertexId
+  );
+  const hexes = useGameStore((s) => s.hexes);
+  const seaHexes = useGameStore((s) => s.seaHexes);
+  const vertices = useGameStore((s) => s.vertices);
+  const edges = useGameStore((s) => s.edges);
+  const harbors = useGameStore((s) => s.harbors);
+  const robberHexId = useGameStore((s) => s.robberHexId);
+  const dice = useGameStore((s) => s.dice);
+  const selectedBuildTarget = useGameStore((s) => s.selectedBuildTarget);
+  const activeModal = useGameStore((s) => s.activeModal);
+  const cameraResetToken = useGameStore((s) => s.cameraResetToken);
+
+  const placeSetupSettlement = useGameStore((s) => s.placeSetupSettlement);
+  const placeSetupRoad = useGameStore((s) => s.placeSetupRoad);
+  const buildRoad = useGameStore((s) => s.buildRoad);
+  const moveRobber = useGameStore((s) => s.moveRobber);
+  const setSelectedBuildTarget = useGameStore((s) => s.setSelectedBuildTarget);
+  const setHoveredHexId = useGameStore((s) => s.setHoveredHexId);
+
+  const stateSnapshot = useMemo(
+    () => useGameStore.getState(),
+    // Re-sync snapshot whenever any topology, piece, player, or turn dependency changes
+    [
+      phase,
+      players,
+      currentPlayerIndex,
+      lastSetupSettlementVertexId,
+      hexes,
+      vertices,
+      edges,
+      robberHexId,
+    ]
+  );
+  const currentPlayer = players[currentPlayerIndex];
+  const isHumanTurn =
+    phase !== 'MENU' &&
+    phase !== 'GAME_OVER' &&
+    currentPlayerIndex === localPlayerId &&
+    !currentPlayer?.isAI;
+
+  const isBoardInteractive = isHumanTurn && activeModal === 'none';
+
+  const legalRobberHexIds = useMemo(() => {
+    if (!isBoardInteractive || phase !== 'MOVE_ROBBER') {
+      return new Set<string>();
+    }
+    return new Set(getLegalRobberHexes(stateSnapshot));
+  }, [isBoardInteractive, phase, stateSnapshot]);
+
+  const legalSettlementVertexIds = useMemo(() => {
+    if (!isBoardInteractive) return [];
+    if (phase === 'SETUP_SETTLEMENT') {
+      return getLegalSettlementVertices(stateSnapshot, currentPlayerIndex, true);
+    }
+    if (phase === 'MAIN_TURN') {
+      return getLegalSettlementVertices(
+        stateSnapshot,
+        currentPlayerIndex,
+        false
+      );
+    }
+    return [];
+  }, [isBoardInteractive, phase, currentPlayerIndex, stateSnapshot]);
+
+  const legalCityVertexIds = useMemo(() => {
+    if (!isBoardInteractive || phase !== 'MAIN_TURN') return [];
+    return getLegalCityVertices(stateSnapshot, currentPlayerIndex);
+  }, [isBoardInteractive, phase, currentPlayerIndex, stateSnapshot]);
+
+  const legalEdgeIds = useMemo(() => {
+    if (!isBoardInteractive) return [];
+    if (phase === 'SETUP_ROAD') {
+      return getLegalRoadEdges(
+        stateSnapshot,
+        currentPlayerIndex,
+        lastSetupSettlementVertexId
+      );
+    }
+    if (phase === 'ROAD_BUILDING' || phase === 'MAIN_TURN') {
+      return getLegalRoadEdges(stateSnapshot, currentPlayerIndex);
+    }
+    return [];
+  }, [
+    isBoardInteractive,
+    phase,
+    currentPlayerIndex,
+    lastSetupSettlementVertexId,
+    stateSnapshot,
+  ]);
+
+  const canAffordRoad =
+    phase === 'SETUP_ROAD' ||
+    phase === 'ROAD_BUILDING' ||
+    (currentPlayer
+      ? canAfford(currentPlayer.resources, BUILD_COSTS.road)
+      : false);
+  const canAffordSettlement =
+    phase === 'SETUP_SETTLEMENT' ||
+    (currentPlayer
+      ? canAfford(currentPlayer.resources, BUILD_COSTS.settlement)
+      : false);
+  const canAffordCity = currentPlayer
+    ? canAfford(currentPlayer.resources, BUILD_COSTS.city)
+    : false;
+
+  const handleSelectSettlementVertex = useCallback(
+    (vertexId: string) => {
+      if (phase === 'SETUP_SETTLEMENT') {
+        placeSetupSettlement(vertexId);
+      } else if (phase === 'MAIN_TURN') {
+        setSelectedBuildTarget({ kind: 'settlement', id: vertexId });
+      }
+    },
+    [phase, placeSetupSettlement, setSelectedBuildTarget]
+  );
+
+  const handleSelectCityVertex = useCallback(
+    (vertexId: string) => {
+      if (phase === 'MAIN_TURN') {
+        setSelectedBuildTarget({ kind: 'city', id: vertexId });
+      }
+    },
+    [phase, setSelectedBuildTarget]
+  );
+
+  const handleSelectEdge = useCallback(
+    (edgeId: string) => {
+      if (phase === 'SETUP_ROAD') {
+        placeSetupRoad(edgeId);
+      } else if (phase === 'ROAD_BUILDING') {
+        buildRoad(edgeId);
+      } else if (phase === 'MAIN_TURN') {
+        setSelectedBuildTarget({ kind: 'road', id: edgeId });
+      }
+    },
+    [phase, placeSetupRoad, buildRoad, setSelectedBuildTarget]
+  );
+
+  const handleSelectRobberHex = useCallback(
+    (hexId: string) => {
+      if (phase === 'MOVE_ROBBER') {
+        moveRobber(hexId);
+      }
+    },
+    [phase, moveRobber]
+  );
+
+  const handleHoverHex = useCallback(
+    (hexId: string | null, leavingHexId?: string) => {
+      if (hexId !== null) {
+        setHoveredHexId(hexId);
+      } else if (!leavingHexId || useGameStore.getState().hoveredHexId === leavingHexId) {
+        setHoveredHexId(null);
+      }
+    },
+    [setHoveredHexId]
+  );
+
+  const rolledNumber = dice && !dice.rolling ? dice.total : null;
+
+  return (
+    <>
+      <color attach="background" args={['#8d5228']} />
+      <fog attach="fog" args={['#94592f', 20, 36]} />
+
+      <ambientLight intensity={0.48} color="#fff5e6" />
+      <hemisphereLight args={['#fff5dc', '#7a4a27', 0.56]} />
+      <directionalLight
+        position={[6.5, 11.5, 5.5]}
+        intensity={1.45}
+        color="#fff0d2"
+        castShadow
+        shadow-mapSize-width={2048}
+        shadow-mapSize-height={2048}
+        shadow-camera-near={1}
+        shadow-camera-far={28}
+        shadow-camera-left={-8}
+        shadow-camera-right={8}
+        shadow-camera-top={8}
+        shadow-camera-bottom={-8}
+        shadow-bias={-0.0004}
+      />
+      <directionalLight
+        position={[-6, 5, -5]}
+        intensity={0.32}
+        color="#b5dcff"
+      />
+
+      <CameraRig resetToken={cameraResetToken} />
+
+      <WoodTabletop />
+      <CornerClouds />
+
+      <SeaRing seaHexes={seaHexes} harbors={harbors} vertices={vertices} />
+      <HexGrid
+        hexes={hexes}
+        robberHexId={robberHexId}
+        rolledNumber={rolledNumber}
+        legalRobberHexIds={legalRobberHexIds}
+        onSelectRobberHex={handleSelectRobberHex}
+        onHoverHex={handleHoverHex}
+      />
+      <BoardPieces
+        players={players}
+        hexes={hexes}
+        vertices={vertices}
+        edges={edges}
+        robberHexId={robberHexId}
+        legalSettlementVertexIds={legalSettlementVertexIds}
+        legalCityVertexIds={legalCityVertexIds}
+        legalEdgeIds={legalEdgeIds}
+        canAffordRoad={canAffordRoad}
+        canAffordSettlement={canAffordSettlement}
+        canAffordCity={canAffordCity}
+        selectedBuildTarget={
+          isBoardInteractive && phase === 'MAIN_TURN' ? selectedBuildTarget : null
+        }
+        onSelectSettlementVertex={handleSelectSettlementVertex}
+        onSelectCityVertex={handleSelectCityVertex}
+        onSelectEdge={handleSelectEdge}
+      />
+      <Dice3D dice={dice} />
+    </>
+  );
+};
+
+export const CatanScene: React.FC = () => {
+  return (
+    <div className="w-full h-full relative select-none">
+      <Canvas
+        shadows
+        dpr={[1, 2]}
+        camera={{
+          position: [
+            DEFAULT_CAMERA_POS.x,
+            DEFAULT_CAMERA_POS.y,
+            DEFAULT_CAMERA_POS.z,
+          ],
+          fov: 38,
+          near: 0.1,
+          far: 60,
+        }}
+        gl={{
+          antialias: true,
+          powerPreference: 'high-performance',
+          toneMapping: THREE.ACESFilmicToneMapping,
+          toneMappingExposure: 1.05,
+        }}
+      >
+        <SceneContent />
+      </Canvas>
+    </div>
+  );
+};
+
+export default CatanScene;
